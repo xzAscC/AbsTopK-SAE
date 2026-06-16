@@ -1,11 +1,14 @@
 # AbsTopK: Rethinking Sparse Autoencoders For Bidirectional Features
 
+[![ICLR 2026](https://img.shields.io/badge/ICLR-2026-0044cc.svg)](https://openreview.net/forum?id=EEs6I4cO7S)
 [![arXiv](https://img.shields.io/badge/arXiv-2510.00404-b31b1b.svg)](https://arxiv.org/abs/2510.00404)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
 [![Python](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.8+-ee4c2c.svg)](https://pytorch.org/)
 
-Official PyTorch implementation of **"AbsTopK: Rethinking Sparse Autoencoders For Bidirectional Features"** (arXiv:2510.00404).
+**Links:** [Paper (arXiv)](https://arxiv.org/abs/2510.00404) · [OpenReview](https://openreview.net/forum?id=EEs6I4cO7S) · [ICLR 2026 Poster](https://iclr.cc/virtual/2026/poster/10010696) · [Slides](https://iclr.cc/media/iclr-2026/Slides/10010696_iHc3CCx.pdf)
+
+Official PyTorch implementation of **"AbsTopK: Rethinking Sparse Autoencoders For Bidirectional Features"**, accepted to **ICLR 2026**.
 
 > Sparse autoencoders (SAEs) decompose large language model hidden states into
 > interpretable features. We derive common SAE variants (ReLU, JumpReLU, TopK)
@@ -152,11 +155,12 @@ steering tasks from the paper:
 If you find this work useful, please cite:
 
 ```bibtex
-@article{zhu2025abstopk,
-  title   = {AbsTopK: Rethinking Sparse Autoencoders For Bidirectional Features},
-  author  = {Zhu, Xudong and Khalili, Mohammad Mahdi and Zhu, Zhihui},
-  journal = {arXiv preprint arXiv:2510.00404},
-  year    = {2025}
+@inproceedings{zhu2026abstopk,
+  title     = {AbsTopK: Rethinking Sparse Autoencoders For Bidirectional Features},
+  author    = {Zhu, Xudong and Khalili, Mohammad Mahdi and Zhu, Zhihui},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2026},
+  url       = {https://openreview.net/forum?id=EEs6I4cO7S}
 }
 ```
 
