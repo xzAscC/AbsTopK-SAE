@@ -1,4 +1,5 @@
 import argparse
+import csv
 import os
 import yaml
 import torch
@@ -13,7 +14,7 @@ from loguru import logger
 from dotenv import load_dotenv
 from utils import seed_setup
 from data import ActivationsStore
-from sae import BatchTopKSAE, BaseAutoencoder, BatchAbsoluteKSAE, JumpReLUSAE
+from sae import BatchTopKSAE, BaseAutoencoder, BatchAbsoluteKSAE, JumpReLUSAE, ReLUSAE, GatedSAE
 from functools import partial
 
 load_dotenv()
@@ -23,7 +24,40 @@ APPRISE_GMAIL = os.getenv("APPRISE_GMAIL")
 APPRISE_PWD = os.getenv("APPRISE_PWD")
 HF_TOKEN = os.getenv("HF_TOKEN")
 
-huggingface_hub.login(HF_TOKEN)
+if HF_TOKEN:
+    huggingface_hub.login(HF_TOKEN)
+else:
+    logger.warning("HF_TOKEN not set – skipping Hugging Face login. "
+                   "Private/gated models will be inaccessible.")
+
+TRAINER_CSV_HEADER = [
+    "step",
+    "loss",
+    "l2_loss",
+    "l1_loss",
+    "l0_norm",
+    "l1_norm",
+    "aux_loss",
+    "num_dead_features",
+    "positive_features",
+    "negative_features",
+    "ce_degradation",
+    "recovery_from_zero",
+    "recovery_from_mean",
+]
+
+
+def _init_csv(csv_path: str) -> None:
+    os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(TRAINER_CSV_HEADER)
+
+
+def _log_csv_row(csv_path: str, row: dict) -> None:
+    with open(csv_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow([row.get(h, "") for h in TRAINER_CSV_HEADER])
 
 
 def config() -> argparse.Namespace:
@@ -46,23 +80,22 @@ def config() -> argparse.Namespace:
     parser.add_argument("--config_save_path", type=str, default="./configs/")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument("--verbose", type=bool, default=True)
+    parser.add_argument("--verbose", action=argparse.BooleanOptionalAction, default=True)
 
     # SAE specific
     parser.add_argument(
         "--sae_name",
         type=str,
         default="batchabsolutek",
-        choices=["batchabsolutek", "batchtopk", "jumprelu"],
+        choices=["batchabsolutek", "batchtopk", "jumprelu", "relu", "gated"],
     )
     parser.add_argument("--layer", type=int, default=3)
     parser.add_argument("--torch_dtype", type=str, default="bfloat16")
     parser.add_argument("--batch_size", type=int, default=128)
     parser.add_argument("--aux_penalty", type=float, default=1 / 32)
     parser.add_argument("--k", type=int, default=51)
-    parser.add_argument("--lr", type=int, default=3e-4)
-    parser.add_argument("--steps", type=int, default=10000)
-    parser.add_argument("--input_unit_norm", type=bool, default=True)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--input_unit_norm", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dictionary_factor", type=int, default=16)
     parser.add_argument("--bandwidth", type=float, default=0.001)
     parser.add_argument("--l1_coeff", type=float, default=0.004)
@@ -109,6 +142,8 @@ def config() -> argparse.Namespace:
             "google/gemma-2-2b",
             "Qwen/Qwen3-4B",
             "openai-community/gpt2",
+            "meta-llama/Llama-3.1-8B",
+            "google/gemma-3-12b",
         ],
     )
 
@@ -127,6 +162,10 @@ def post_init_cfg(args: argparse.Namespace) -> dict:
     elif cfg["model_name"] == "google/gemma-2-2b":
         cfg["hook_point"] = f"blocks.{cfg['layer']}.hook_resid_post"
     elif cfg["model_name"] == "EleutherAI/pythia-70m":
+        cfg["hook_point"] = f"blocks.{cfg['layer']}.hook_resid_post"
+    elif cfg["model_name"] == "meta-llama/Llama-3.1-8B":
+        cfg["hook_point"] = f"blocks.{cfg['layer']}.hook_resid_post"
+    elif cfg["model_name"] == "google/gemma-3-12b":
         cfg["hook_point"] = f"blocks.{cfg['layer']}.hook_resid_post"
     else:
         raise ValueError(f"Invalid model name: {cfg['model_name']}")
@@ -203,16 +242,32 @@ def SAETrainer() -> None:
         sae = BatchTopKSAE(cfg)
     elif args.sae_name == "jumprelu":
         sae = JumpReLUSAE(cfg)
+    elif args.sae_name == "relu":
+        sae = ReLUSAE(cfg)
+    elif args.sae_name == "gated":
+        sae = GatedSAE(cfg)
     else:
         raise ValueError(f"Invalid SAE name: {args.sae_name}")
 
     # Step 3: Training
-    train_sae(sae, activations_store, model, cfg)
-
-    notify_gmail(
-        message=f"SAE{args.sae_name}_{model_name}_Layer{args.layer}_{args.dataset} training completed",
-        subject=f"SAE Training Completed - {model_name} Layer {args.layer} {args.sae_name} SAE {args.dataset}",
+    csv_dir = os.path.join("logs", f"{cfg['sae_name']}_metrics")
+    model_tag = cfg["model_name"].split("/")[-1]
+    csv_path = os.path.join(
+        csv_dir,
+        f"{model_tag}_layer{cfg['layer']}_k{cfg['k']}_{cfg['sae_name']}.csv",
     )
+    _init_csv(csv_path)
+    logger.info(f"CSV metrics will be saved to {csv_path}")
+
+    train_sae(sae, activations_store, model, cfg, csv_path)
+
+    if APPRISE_GMAIL and APPRISE_PWD:
+        notify_gmail(
+            message=f"SAE{args.sae_name}_{model_name}_Layer{args.layer}_{args.dataset} training completed",
+            subject=f"SAE Training Completed - {model_name} Layer {args.layer} {args.sae_name} SAE {args.dataset}",
+        )
+    else:
+        logger.info("Training completed (email notification skipped – no credentials).")
     return None
 
 
@@ -221,6 +276,7 @@ def train_sae(
     activations_store: ActivationsStore,
     model: transformer_lens.HookedTransformer,
     cfg: dict,
+    csv_path: str | None = None,
 ) -> None:
     # num_batches = cfg["num_tokens"] // cfg["batch_size"]
     optimizer = torch.optim.Adam(
@@ -248,8 +304,26 @@ def train_sae(
             },
             step=idx,
         )
+
+        csv_row = {
+            "step": idx,
+            "loss": sae_output["loss"].item(),
+            "l2_loss": sae_output["l2_loss"].item(),
+            "l1_loss": sae_output["l1_loss"].item(),
+            "l0_norm": sae_output["l0_norm"].item(),
+            "l1_norm": sae_output["l1_norm"].item(),
+            "aux_loss": sae_output["aux_loss"].item(),
+            "num_dead_features": sae_output["num_dead_features"].item(),
+            "positive_features": sae_output["positive_features"].item(),
+            "negative_features": sae_output["negative_features"].item(),
+        }
+
         if idx % cfg["perf_log_freq"] == 0:
-            log_model_performance(idx, model, activations_store, sae)
+            perf = log_model_performance(idx, model, activations_store, sae)
+            if perf is not None:
+                csv_row.update(perf)
+        if csv_path:
+            _log_csv_row(csv_path, csv_row)
         if idx % cfg["checkpoint_freq"] == 0:
             save_checkpoint(sae, cfg, idx)
 
@@ -293,15 +367,9 @@ def log_model_performance(
     sae: BaseAutoencoder,
     index: int = None,
     batch_tokens: torch.Tensor = None,
-) -> None:
-    """Log the model performance
+) -> dict | None:
+    model.eval()
 
-    Args:
-        idx: int: Index of the batch
-        model: transformer_lens.HookedTransformer: Model
-        activation_store: ActivationsStore: Activations store
-        sae: BaseAutoencoder: SAE
-    """
     if batch_tokens is None:
         batch_tokens = activations_store.get_batch_tokens()[
             : sae.cfg["batch_size"] // sae.cfg["seq_len"]
@@ -310,9 +378,13 @@ def log_model_performance(
         -1, sae.cfg["act_size"]
     )
 
+    saved_num_not_active = sae.num_batches_not_active.clone()
+
     sae_output = sae(batch)["sae_out"].reshape(
         batch_tokens.shape[0], batch_tokens.shape[1], -1
     )
+
+    sae.num_batches_not_active.copy_(saved_num_not_active)
 
     original_loss = model(batch_tokens, return_type="loss").item()
     reconstr_loss = model.run_with_hooks(
@@ -347,7 +419,12 @@ def log_model_performance(
         log_dict = {f"{k}_{index}": v for k, v in log_dict.items()}
 
     mlflow.log_metrics(log_dict, step=idx)
-    return None
+
+    return {
+        "ce_degradation": ce_degradation,
+        "recovery_from_zero": (reconstr_loss - zero_loss) / zero_degradation,
+        "recovery_from_mean": (reconstr_loss - mean_loss) / mean_degradation,
+    }
 
 
 def save_checkpoint(sae: BaseAutoencoder, cfg: dict, idx: int) -> None:
