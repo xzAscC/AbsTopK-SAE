@@ -233,3 +233,7 @@ mlruns_old/
 
 # checkpoints
 checkpoints/
+
+# agent files
+.omo/
+68afce86e06aad51e73cc00c/

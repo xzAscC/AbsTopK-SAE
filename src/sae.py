@@ -176,11 +176,11 @@ class BatchAbsoluteKSAE(BaseAutoencoder):
         l2_loss = (x_reconstruct.float() - x.float()).pow(2).mean()
         l1_norm = acts_topk.float().abs().sum(-1).mean()
         l1_loss = self.cfg["l1_coeff"] * l1_norm
-
-        # AbsoluteKSAE implementation
-        l0_norm = (acts_topk.abs() > 0).float().sum(-1).mean()
+        l0_norm = (acts_topk != 0).float().sum(-1).mean()
         aux_loss = self.get_auxiliary_loss(x, x_reconstruct, acts)
-        # loss = l2_loss + l1_loss + aux_loss
+
+        # Sparsity is hard-enforced by the AbsTopK operator, so L1 regularization
+        # is not needed in the loss. l1_loss is tracked for logging only.
         loss = l2_loss + aux_loss
         num_dead_features = (
             self.num_batches_not_active > self.cfg["n_batches_to_dead"]
@@ -240,19 +240,62 @@ class BatchAbsoluteKSAE(BaseAutoencoder):
             return torch.tensor(0, dtype=x.dtype, device=x.device)
 
 
+class GatedSAE(BaseAutoencoder):
+    """Gated SAE (Rajamanoharan et al. 2024). Separate gate and magnitude paths.
+
+    pi_gate = sigmoid((x - b_dec) @ W_gate + b_gate)
+    pi_mag = ReLU((x - b_dec) @ W_enc + b_enc)
+    z = pi_gate * pi_mag
+    Loss = MSE + L1_coeff * L0(pi_gate)
+    """
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.W_gate = torch.nn.Parameter(
+            torch.nn.init.kaiming_uniform_(
+                torch.empty(cfg["act_size"], cfg["dict_size"])
+            )
+        )
+        self.b_gate = torch.nn.Parameter(torch.zeros(cfg["dict_size"]))
+
+    def forward(self, x):
+        x, x_mean, x_std = self.preprocess_input(x)
+        x_cent = x - self.b_dec
+        pi_gate = torch.sigmoid(x_cent @ self.W_gate + self.b_gate)
+        pi_mag = torch.relu(x_cent @ self.W_enc + self.b_enc)
+        feature_acts = pi_gate * pi_mag
+        x_reconstruct = feature_acts @ self.W_dec + self.b_dec
+        self.update_inactive_features(feature_acts)
+        return self.get_loss_dict(x, x_reconstruct, feature_acts, pi_gate, x_mean, x_std)
+
+    def get_loss_dict(self, x, x_reconstruct, acts, pi_gate, x_mean, x_std):
+        l2_loss = (x_reconstruct.float() - x.float()).pow(2).mean()
+        l0_norm = (pi_gate > 0.5).float().sum(-1).mean()
+        l1_loss = self.cfg["l1_coeff"] * l0_norm
+        l1_norm = acts.float().abs().sum(-1).mean()
+        loss = l2_loss + l1_loss
+        num_dead_features = (self.num_batches_not_active > self.cfg["n_batches_to_dead"]).sum()
+        sae_out = self.postprocess_output(x_reconstruct, x_mean, x_std)
+        return {
+            "sae_out": sae_out,
+            "feature_acts": acts,
+            "num_dead_features": num_dead_features,
+            "loss": loss,
+            "l1_loss": l1_loss,
+            "l2_loss": l2_loss,
+            "l0_norm": l0_norm,
+            "l1_norm": l1_norm,
+            "aux_loss": torch.tensor(0, dtype=x.dtype, device=x.device),
+            "positive_features": (acts > 0).float().sum(-1).mean(),
+            "negative_features": (acts < 0).float().sum(-1).mean(),
+        }
+
+
 class BatchTopKSAE(BaseAutoencoder):
     def __init__(self, cfg):
         super().__init__(cfg)
 
     def forward(self, x) -> dict:
-        """Forward pass
-
-        Args:
-            x: torch.Tensor: Input tensor
-
-        Returns:
-            dict: Output dictionary
-        """
         x, x_mean, x_std = self.preprocess_input(x)
 
         x_cent = x - self.b_dec
@@ -275,7 +318,6 @@ class BatchTopKSAE(BaseAutoencoder):
         l1_loss = self.cfg["l1_coeff"] * l1_norm
         l0_norm = (acts_topk > 0).float().sum(-1).mean()
         aux_loss = self.get_auxiliary_loss(x, x_reconstruct, acts)
-        # loss = l2_loss + l1_loss + aux_loss
         loss = l2_loss + aux_loss
         num_dead_features = (
             self.num_batches_not_active > self.cfg["n_batches_to_dead"]
@@ -316,6 +358,42 @@ class BatchTopKSAE(BaseAutoencoder):
             return l2_loss_aux
         else:
             return torch.tensor(0, dtype=x.dtype, device=x.device)
+
+
+class ReLUSAE(BaseAutoencoder):
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+
+    def forward(self, x):
+        x, x_mean, x_std = self.preprocess_input(x)
+        x_cent = x - self.b_dec
+        acts = torch.relu(x_cent @ self.W_enc + self.b_enc)
+        x_reconstruct = acts @ self.W_dec + self.b_dec
+        self.update_inactive_features(acts)
+        return self.get_loss_dict(x, x_reconstruct, acts, x_mean, x_std)
+
+    def get_loss_dict(self, x, x_reconstruct, acts, x_mean, x_std):
+        l2_loss = (x_reconstruct.float() - x.float()).pow(2).mean()
+        l1_norm = acts.float().abs().sum(-1).mean()
+        l1_loss = self.cfg["l1_coeff"] * l1_norm
+        l0_norm = (acts > 0).float().sum(-1).mean()
+        loss = l2_loss + l1_loss
+        num_dead_features = (self.num_batches_not_active > self.cfg["n_batches_to_dead"]).sum()
+        sae_out = self.postprocess_output(x_reconstruct, x_mean, x_std)
+        return {
+            "sae_out": sae_out,
+            "feature_acts": acts,
+            "num_dead_features": num_dead_features,
+            "loss": loss,
+            "l1_loss": l1_loss,
+            "l2_loss": l2_loss,
+            "l0_norm": l0_norm,
+            "l1_norm": l1_norm,
+            "aux_loss": torch.tensor(0, dtype=x.dtype, device=x.device),
+            "positive_features": (acts > 0).float().sum(-1).mean(),
+            "negative_features": (acts < 0).float().sum(-1).mean(),
+        }
 
 
 class RectangleFunction(torch.autograd.Function):
@@ -400,6 +478,8 @@ class JumpReLUSAE(BaseAutoencoder):
         feature_magnitudes = self.jumprelu(pre_activations)
         feature_magnitudes = feature_magnitudes.to(self.dtype)
         x_reconstructed = feature_magnitudes @ self.W_dec + self.b_dec
+
+        self.update_inactive_features(feature_magnitudes)
 
         return self.get_loss_dict(x, x_reconstructed, feature_magnitudes, x_mean, x_std)
 
