@@ -41,7 +41,7 @@ class ActivationsStore:
         while len(all_tokens) < self.model_batch_size * self.context_size:
             batch = next(self.dataset)
             if self.tokens_column == "text" or self.tokens_column == "output":
-                tokens = self.model.to_tokens(batch["text"], truncate=True, move_to_device=True, prepend_bos=True).squeeze(0)
+                tokens = self.model.to_tokens(batch[self.tokens_column], truncate=True, move_to_device=True, prepend_bos=True).squeeze(0)
             else:
                 tokens = batch[self.tokens_column]
             all_tokens.extend(tokens)
