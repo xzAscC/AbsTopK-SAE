@@ -41,7 +41,7 @@ This project uses [`uv`](https://docs.astral.sh/uv/) for dependency management
 and targets Python ≥ 3.12.
 
 ```bash
-git clone https://github.com/GoXzascc/AbsTopK-SAE.git
+git clone https://github.com/xzAscC/AbsTopK-SAE.git
 cd AbsTopK-SAE
 uv sync
 ```
